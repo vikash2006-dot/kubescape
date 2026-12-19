@@ -490,6 +490,13 @@ func TestRedactArg_URLParameters(t *testing.T) {
 		{"https://x/?filter={a;b}&token=" + fake, "https://x/?filter={a;b}&token=XXXXXX"},
 		{"jdbc:mysql://db/app?q={&password=" + fake, "jdbc:mysql://db/app?q={&password=XXXXXX"},
 		{"--url=JDBC:SQLSERVER://db;Password={alpha;bravo};user=sa", "--url=JDBC:SQLSERVER://db;Password=XXXXXX;user=sa"},
+		// A braced SQL Server value may hold a newline as well as ;.
+		{"jdbc:sqlserver://db;password={alpha;\nbravo};user=sa", "jdbc:sqlserver://db;password=XXXXXX;user=sa"},
+		{"jdbc:sqlserver://db\n;password={alpha;\nbravo}", "jdbc:sqlserver://db\n;password=XXXXXX"},
+		// Only the URL's own scheme selects the SQL Server rules, not
+		// jdbc:sqlserver: text in the query of another URL.
+		{"https://x/?token=" + fake + "&driver=jdbc:sqlserver://db", "https://x/?token=XXXXXX&driver=jdbc:sqlserver://db"},
+		{"https://x/?driver=jdbc:sqlserver://db;password={a&token=" + fake, "https://x/?driver=jdbc:sqlserver://db;password=XXXXXX&token=XXXXXX"},
 		{"https://x/?password=", "https://x/?password="},
 		// Outside a URL, a ?key=value is left to the other rules.
 		{"echo a?password=b", "echo a?password=b"},
@@ -526,6 +533,16 @@ func TestRedactCommandLine_URLParameters(t *testing.T) {
 		{"value wrapped in literal apostrophes",
 			[]string{"curl", "https://x/?token='" + fake + "'"},
 			[]string{"curl", "https://x/?token=XXXXXX"}},
+		// The URL pass keeps the closing delimiter of a substitution.
+		{"URL inside a command substitution",
+			[]string{"sh", "-c", "echo $(curl https://x/?token=" + fake + ")"},
+			[]string{"sh", "-c", "echo $(curl https://x/?token=XXXXXX)"}},
+		{"URL inside a backtick substitution",
+			[]string{"sh", "-c", "echo `curl https://x/?token=" + fake + "`"},
+			[]string{"sh", "-c", "echo `curl https://x/?token=XXXXXX`"}},
+		{"substitution as a URL value",
+			[]string{"sh", "-c", "curl \"https://x/?a=$(cat /a)&password=" + fake + "\""},
+			[]string{"sh", "-c", "curl \"https://x/?a=$(cat /a)&password=XXXXXX\""}},
 		{"command substitution next to a URL",
 			[]string{"sh", "-c", "curl https://x/?token=" + fake + " $(mysql -p" + fake + ")"},
 			[]string{"sh", "-c", "curl https://x/?token=XXXXXX $(mysql -pXXXXXX)"}},

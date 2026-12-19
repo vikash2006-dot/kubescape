@@ -41,14 +41,16 @@ var (
 	// matched within one argument or shell word, where quotes are part of the
 	// value, so the value runs to the next parameter or the fragment. The name
 	// runs to the =, so names like token[] are checked too.
-	urlParamPattern = regexp.MustCompile(`([?&;])([^=&;#?/]+)=([^&;#]*)`)
+	urlParamPattern = regexp.MustCompile("([?&;])([^=&;#?/\x00]+)=([^&;#\x00]*)")
 
 	// The ;-separated properties of a SQL Server JDBC URL. Only there can a
-	// value hold ; by putting it in braces, with }} for a literal }, as in
-	// jdbc:sqlserver://db;password={a;b}. A brace that is never closed runs to
-	// the end of the word. & and # are not separators here.
-	sqlServerURLPattern   = regexp.MustCompile(`(?i)^(.*?jdbc:sqlserver:)(.*)$`)
-	sqlServerParamPattern = regexp.MustCompile(`(;)([^=;]+)=(\{(?:[^}]|\}\})*(?:\}[^;]*|$)|[^;]*)`)
+	// value hold ; or a newline by putting it in braces, with }} for a
+	// literal }, as in jdbc:sqlserver://db;password={a;b}. A brace that is
+	// never closed runs to the end of the word. & and # are not separators.
+	// The scheme pattern is matched against the text before the word's first
+	// ://, so jdbc:sqlserver: in the query of another URL doesn't count.
+	sqlServerSchemePattern = regexp.MustCompile(`(?i)(^|[^a-z0-9+.:-])jdbc:sqlserver$`)
+	sqlServerParamPattern  = regexp.MustCompile("(;)([^=;\x00]+)=(\\{(?:[^}]|\\}\\})*(?:\\}[^;\x00]*|$)|[^;\x00]*)")
 
 	// Names that hold a password itself. Their value is the password even when
 	// it reads true or false, unlike a switch such as --enable-token-auth.
@@ -268,14 +270,75 @@ func skipJSONSpace(s string, i int) int {
 // jdbc:mysql://db/app?user=u&password=X or https://api/x?access_token=X.
 // It runs on a single argument or shell word, after a script has been split,
 // so a value can't swallow a pipeline or the command after it.
+//
+// Command substitutions in the word were masked on their own already, so
+// they are set aside for this pass: a value then ends where a $(...) or
+// `...` starts, and the substitution keeps its closing delimiter.
 func redactURLParams(s string) string {
 	if !strings.Contains(s, "://") {
 		return s
 	}
-	if m := sqlServerURLPattern.FindStringSubmatch(s); m != nil {
-		return m[1] + maskURLParams(sqlServerParamPattern, m[2])
+	hidden, subs := hideSubstitutions(s)
+	scheme := strings.Index(hidden, "://")
+	if scheme < 0 {
+		return s
 	}
-	return maskURLParams(urlParamPattern, s)
+	if sqlServerSchemePattern.MatchString(hidden[:scheme]) {
+		hidden = hidden[:scheme] + maskURLParams(sqlServerParamPattern, hidden[scheme:])
+	} else {
+		hidden = maskURLParams(urlParamPattern, hidden)
+	}
+	for _, sub := range subs {
+		hidden = strings.Replace(hidden, substitutionMark, sub, 1)
+	}
+	return hidden
+}
+
+// substitutionMark stands in for a command substitution while URL
+// parameters are masked. A NUL can't occur in a process argument.
+const substitutionMark = "\x00"
+
+// hideSubstitutions replaces each $(...) or `...` in word, outside single
+// quotes, with substitutionMark and returns them in order.
+func hideSubstitutions(word string) (string, []string) {
+	if strings.Contains(word, substitutionMark) || !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') {
+		return word, nil
+	}
+	var b strings.Builder
+	var subs []string
+	var quote byte
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+			b.WriteByte(c)
+		case c == '\\' && i+1 < len(word):
+			b.WriteString(word[i : i+2])
+			i++
+		case isSubstitutionStart(word, i):
+			end, _ := scanSubstitution(word, i)
+			if end < len(word) {
+				end++
+			}
+			subs = append(subs, word[i:end])
+			b.WriteString(substitutionMark)
+			i = end - 1
+		case c == '"' || c == '\'':
+			switch quote {
+			case c:
+				quote = 0
+			case 0:
+				quote = c
+			}
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), subs
 }
 
 func maskURLParams(pattern *regexp.Regexp, s string) string {
